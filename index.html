@@ -51,6 +51,12 @@
     display: flex; align-items: center; justify-content: center;
     font-size: 14px; font-weight: 600; color: #1a73e8;
   }
+  .clock-diff {
+    margin-top: 14px; min-height: 18px;
+    font-size: 12px; color: #888; line-height: 1.6; cursor: pointer;
+  }
+  .clock-diff.ok { color: #389e0d; }
+  .clock-diff.warn { color: #ad6800; font-weight: 600; }
   .share { margin-top: 26px; padding-top: 20px; border-top: 1px solid #f0f0f0; }
   .share-row { display: flex; gap: 8px; }
   .share-row input { flex: 1; font-size: 12px; color: #666; background: #fafafa; }
@@ -126,6 +132,7 @@
       </svg>
       <div class="ring-text" id="countdown">--</div>
     </div>
+    <p id="clockDiff" class="clock-diff" title="点击重新检测" aria-live="polite">正在检测设备时间与标准时间的偏差…</p>
   </div>
 
   <div class="share">
@@ -154,7 +161,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var secretEl = $('secret'), periodEl = $('period'), digitsEl = $('digits'), algoEl = $('algorithm');
   var prevTokenEl = $('prevToken'), tokenEl = $('token'), nextTokenEl = $('nextToken');
-  var countdownEl = $('countdown'), ringFg = $('ringFg');
+  var countdownEl = $('countdown'), ringFg = $('ringFg'), clockDiffEl = $('clockDiff');
   var shareLinkEl = $('shareLink'), copyBtn = $('copyBtn'), exampleUrlEl = $('exampleUrl');
 
   var RING_C = 2 * Math.PI * 24; // 圆环周长 ≈ 150.8
@@ -267,11 +274,171 @@
     updateSideToken(nextTokenEl, '下一个：', nowMs + periodMs);
   }
 
+  // ---------- 设备时间偏差检测 ----------
+  // 浏览器拿不到标准时间，只能联网向公开时间源取 UTC 时间对比。
+  // 依次尝试多个时间源，任一成功即可；全部失败只影响这行提示，
+  // 不影响验证码生成。请求不带 Cookie、不带 Referer，
+  // URL 里的密钥不会被发给时间源。
+  var TIME_SOURCES = [
+    {
+      url: 'https://time.akamai.com/?iso&ms',
+      parse: function (text) {
+        text = text.trim();
+        var ms = Date.parse(text); // ISO 8601 UTC，如 2026-12-19T15:59:34.123Z
+        if (text.indexOf('.') === -1) ms += 500; // 整秒精度时按截断取中点修正
+        return ms;
+      }
+    },
+    {
+      url: 'https://www.cloudflare.com/cdn-cgi/trace',
+      parse: function (text) {
+        var m = text.match(/(?:^|\n)ts=([0-9]+(?:\.[0-9]+)?)/);
+        if (!m) return NaN;
+        var sec = parseFloat(m[1]);
+        var ms = sec * 1000;
+        if (Math.abs(sec - Math.round(sec)) < 1e-9) ms += 500; // ts 为整秒截断
+        return ms;
+      }
+    },
+    {
+      url: 'https://timeapi.io/api/Time/current/zone?timeZone=UTC',
+      parse: function (text) {
+        var d = JSON.parse(text);
+        return Date.UTC(d.year, d.month - 1, d.day,
+                        d.hour, d.minute, d.seconds, d.milliSeconds || 0);
+      }
+    },
+    {
+      url: 'https://utcnow.io/now',
+      parse: function (text) {
+        return JSON.parse(text).unix_ms;
+      }
+    }
+  ];
+
+  var clockCheckRunning = false;
+  var clockCheckTimer = null;
+  var lastClockCheckAt = 0;
+
+  function scheduleClockCheck(delayMs) {
+    if (clockCheckTimer) clearTimeout(clockCheckTimer);
+    clockCheckTimer = setTimeout(checkClockDiff, delayMs);
+  }
+
+  async function fetchTextWithTimeout(url, timeoutMs) {
+    var options = {
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer'
+    };
+    var controller = null, timer = null;
+    if (window.AbortController) {
+      controller = new AbortController();
+      options.signal = controller.signal;
+      timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    }
+    try {
+      var res = await fetch(url, options);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.text();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function sampleOffsetMs(source) {
+    // 返回 设备时间 - 标准时间（毫秒），正数表示设备快了。
+    // 用请求发出与收到响应的中点近似服务器生成时间戳的时刻，
+    // 以抵消一半网络往返延迟。
+    var startMs = Date.now();
+    var text = await fetchTextWithTimeout(source.url, 5000);
+    var endMs = Date.now();
+    var serverMs = source.parse(text);
+    // 粗略合理性检查（不能和设备时间比，设备时间本身可能差很多）
+    if (!isFinite(serverMs) ||
+        serverMs < Date.UTC(2020, 0, 1) ||
+        serverMs > Date.UTC(2100, 0, 1)) {
+      throw new Error('bad time response');
+    }
+    return (startMs + endMs) / 2 - serverMs;
+  }
+
+  function median(values) {
+    var sorted = values.slice().sort(function (a, b) { return a - b; });
+    var mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2
+      ? sorted[mid]
+      : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+
+  function renderClockDiff(diffMs) {
+    var absSec = Math.abs(diffMs) / 1000;
+    clockDiffEl.classList.remove('ok', 'warn');
+    if (absSec < 1) {
+      clockDiffEl.classList.add('ok');
+      clockDiffEl.textContent =
+        '您的设备时间与标准时间基本一致（相差约 ' + absSec.toFixed(1) + ' 秒）';
+    } else {
+      if (absSec >= 2) clockDiffEl.classList.add('warn');
+      clockDiffEl.textContent =
+        '您的设备时间比标准时间' + (diffMs > 0 ? '快' : '慢') +
+        '约 ' + absSec.toFixed(1) + ' 秒';
+    }
+  }
+
+  async function checkClockDiff() {
+    if (clockCheckRunning) return;
+    if (!window.fetch) {
+      clockDiffEl.textContent = '当前浏览器不支持检测设备时间偏差';
+      return;
+    }
+    clockCheckRunning = true;
+    if (clockCheckTimer) { clearTimeout(clockCheckTimer); clockCheckTimer = null; }
+    clockDiffEl.classList.remove('ok', 'warn');
+    clockDiffEl.textContent = '正在检测设备时间与标准时间的偏差…';
+
+    try {
+      var diffMs = null;
+      for (var i = 0; i < TIME_SOURCES.length && diffMs === null; i++) {
+        var offsets = [];
+        for (var j = 0; j < 3; j++) {
+          try {
+            offsets.push(await sampleOffsetMs(TIME_SOURCES[i]));
+          } catch (e) {
+            break; // 这个源不通，换下一个
+          }
+        }
+        if (offsets.length) diffMs = median(offsets);
+      }
+
+      if (diffMs === null) {
+        clockDiffEl.textContent =
+          '暂时无法获取标准时间，未能检测设备时间偏差（点击重试）';
+        scheduleClockCheck(60 * 1000); // 失败后 1 分钟再试
+      } else {
+        renderClockDiff(diffMs);
+        scheduleClockCheck(5 * 60 * 1000); // 每 5 分钟复检一次
+      }
+    } finally {
+      clockCheckRunning = false;
+      lastClockCheckAt = Date.now();
+    }
+  }
+
   // ---------- 事件绑定 ----------
   [secretEl, periodEl, digitsEl, algoEl].forEach(function (el) {
     el.addEventListener('input', build);
     el.addEventListener('change', build);
   });
+
+  clockDiffEl.addEventListener('click', checkClockDiff);
+  document.addEventListener('visibilitychange', function () {
+    // 手机切到后台再回来时，若距上次检测已超过 1 分钟则复检
+    if (!document.hidden && Date.now() - lastClockCheckAt > 60 * 1000) {
+      checkClockDiff();
+    }
+  });
+  window.addEventListener('online', checkClockDiff);
 
   copyBtn.addEventListener('click', async function () {
     var text = shareLinkEl.value;
@@ -289,6 +456,7 @@
 
   setInterval(refresh, 200); // 令牌只在周期边界变化；环形进度按毫秒平滑推进
   build();
+  checkClockDiff();
 })();
 </script>
 </body>
