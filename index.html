@@ -32,6 +32,13 @@
     transition: color .3s;
   }
   .token.active { color: #1a73e8; }
+  .side-token {
+    min-height: 20px;
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    font-size: 13px; letter-spacing: 2px; color: #999;
+  }
+  .prev-token { margin-bottom: 6px; }
+  .next-token { margin-top: 6px; }
   @keyframes pop { 0% { transform: scale(.95); opacity: .4; } 100% { transform: scale(1); opacity: 1; } }
   .token.pop { animation: pop .35s ease; }
   .ring-wrap { position: relative; width: 56px; height: 56px; margin: 12px auto 0; }
@@ -106,7 +113,9 @@
   </div>
 
   <div class="token-area">
+    <div id="prevToken" class="side-token prev-token">上一个：------</div>
     <div id="token" class="token">------</div>
+    <div id="nextToken" class="side-token next-token">下一个：------</div>
     <div class="ring-wrap">
       <svg width="56" height="56" viewBox="0 0 56 56">
         <circle class="ring-bg" cx="28" cy="28" r="24"
@@ -144,7 +153,8 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var secretEl = $('secret'), periodEl = $('period'), digitsEl = $('digits'), algoEl = $('algorithm');
-  var tokenEl = $('token'), countdownEl = $('countdown'), ringFg = $('ringFg');
+  var prevTokenEl = $('prevToken'), tokenEl = $('token'), nextTokenEl = $('nextToken');
+  var countdownEl = $('countdown'), ringFg = $('ringFg');
   var shareLinkEl = $('shareLink'), copyBtn = $('copyBtn'), exampleUrlEl = $('exampleUrl');
 
   var RING_C = 2 * Math.PI * 24; // 圆环周长 ≈ 150.8
@@ -170,6 +180,18 @@
     // 用 location.href 而非 origin+pathname，file:// 本地打开也能得到正确链接
     return location.href.split(/[?#]/)[0] + '?code=';
   }
+  function resetSideTokens() {
+    prevTokenEl.textContent = '上一个：------';
+    nextTokenEl.textContent = '下一个：------';
+  }
+  function updateSideToken(el, label, timestamp) {
+    // 独立 try：即使这里出错，也不影响当前验证码和倒计时
+    try {
+      el.textContent = label + totp.generate({ timestamp: timestamp });
+    } catch (e) {
+      el.textContent = label + '------';
+    }
+  }
 
   // ---------- 构建 ----------
   function build() {
@@ -180,6 +202,7 @@
       totp = null; lastToken = null;
       tokenEl.textContent = '------';
       tokenEl.classList.remove('active');
+      resetSideTokens();
       countdownEl.textContent = '--';
       ringFg.style.strokeDashoffset = RING_C;
       shareLinkEl.value = base + (secret ? secret : 'YOUR_SECRET_KEY');
@@ -200,6 +223,7 @@
       totp = null;
       tokenEl.textContent = 'ERROR';
       tokenEl.classList.remove('active');
+      resetSideTokens();
       return;
     }
 
@@ -223,8 +247,9 @@
     ringFg.style.strokeDashoffset = RING_C * (1 - pct);
 
     // ==== 修复点 2：令牌生成放入独立 try，出错也不影响上面的倒计时 ====
+    // 三个验证码共用同一次取的 nowMs，避免刚好卡在周期边界时对不上。
     try {
-      var token = totp.generate();
+      var token = totp.generate({ timestamp: nowMs });
       if (token !== lastToken) {
         lastToken = token;
         tokenEl.textContent = token;
@@ -235,6 +260,11 @@
       tokenEl.textContent = 'ERROR';
       tokenEl.classList.remove('active');
     }
+
+    // 上一个 / 下一个验证码：时间戳各偏移一个周期，
+    // 恰好落在相邻的 counter（-1 / +1）。
+    updateSideToken(prevTokenEl, '上一个：', nowMs - periodMs);
+    updateSideToken(nextTokenEl, '下一个：', nowMs + periodMs);
   }
 
   // ---------- 事件绑定 ----------
