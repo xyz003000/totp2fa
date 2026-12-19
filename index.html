@@ -275,12 +275,28 @@
   }
 
   // ---------- 设备时间偏差检测 ----------
-  // 浏览器拿不到标准时间，只能联网向公开时间源取 UTC 时间对比。
-  // 依次尝试多个时间源，任一成功即可；全部失败只影响这行提示，
-  // 不影响验证码生成。请求不带 Cookie、不带 Referer，
-  // URL 里的密钥不会被发给时间源。
+  // 浏览器拿不到标准时间，只能联网向公开时间源取时间对比。
+  // 境内只保留 Cloudflare 中国节点（京东云合作）一个时间源，
+  // 排在最前面；后面是境外时间源兜底。任一成功即可，
+  // 全部失败只影响这行提示，不影响验证码生成。
+  // 请求不带 Cookie、不带 Referer，URL 里的密钥不会被发给时间源。
+  function parseTraceTime(text) {
+    // Cloudflare /cdn-cgi/trace 的 ts= 字段，整秒截断时取中点修正
+    var m = text.match(/(?:^|\n)ts=([0-9]+(?:\.[0-9]+)?)/);
+    if (!m) return NaN;
+    var sec = parseFloat(m[1]);
+    var ms = sec * 1000;
+    if (Math.abs(sec - Math.round(sec)) < 1e-9) ms += 500;
+    return ms;
+  }
+
   var TIME_SOURCES = [
-    {
+    { // Cloudflare 中国节点（京东云合作，境内）
+      url: 'https://www.cloudflare-cn.com/cdn-cgi/trace',
+      timeoutMs: 3000,
+      parse: parseTraceTime
+    },
+    { // 以下为境外时间源，作为兜底
       url: 'https://time.akamai.com/?iso&ms',
       parse: function (text) {
         text = text.trim();
@@ -291,14 +307,7 @@
     },
     {
       url: 'https://www.cloudflare.com/cdn-cgi/trace',
-      parse: function (text) {
-        var m = text.match(/(?:^|\n)ts=([0-9]+(?:\.[0-9]+)?)/);
-        if (!m) return NaN;
-        var sec = parseFloat(m[1]);
-        var ms = sec * 1000;
-        if (Math.abs(sec - Math.round(sec)) < 1e-9) ms += 500; // ts 为整秒截断
-        return ms;
-      }
+      parse: parseTraceTime
     },
     {
       url: 'https://timeapi.io/api/Time/current/zone?timeZone=UTC',
@@ -351,7 +360,7 @@
     // 用请求发出与收到响应的中点近似服务器生成时间戳的时刻，
     // 以抵消一半网络往返延迟。
     var startMs = Date.now();
-    var text = await fetchTextWithTimeout(source.url, 5000);
+    var text = await fetchTextWithTimeout(source.url, source.timeoutMs || 5000);
     var endMs = Date.now();
     var serverMs = source.parse(text);
     // 粗略合理性检查（不能和设备时间比，设备时间本身可能差很多）
@@ -400,10 +409,11 @@
     try {
       var diffMs = null;
       for (var i = 0; i < TIME_SOURCES.length && diffMs === null; i++) {
+        var source = TIME_SOURCES[i];
         var offsets = [];
         for (var j = 0; j < 3; j++) {
           try {
-            offsets.push(await sampleOffsetMs(TIME_SOURCES[i]));
+            offsets.push(await sampleOffsetMs(source));
           } catch (e) {
             break; // 这个源不通，换下一个
           }
